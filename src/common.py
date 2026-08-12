@@ -2,8 +2,8 @@ import os, sys, subprocess, configparser
 from palsav import json_tools
 from resource_resolver import get_base_dir, get_src_dir, get_resources_dir, resource_path, get_user_config_dir
 APP_NAME = 'PalworldSaveTools'
-APP_VERSION = '2.3.3'
-TESTING_VER = '2.3.3'
+APP_VERSION = '2.3.4'
+TESTING_VER = '2.3.4'
 GAME_VERSION = '1.0.2'
 def get_base_directory():
     return get_base_dir()
@@ -74,7 +74,19 @@ def get_preferred_save_path() -> str:
     return get_steam_save_path()
 
 
+def is_restorable_save_dir(path: str) -> bool:
+    if not path or not os.path.isdir(path):
+        return False
+    if 'pst_xgp_' in path:
+        return False
+    if not os.path.isfile(os.path.join(path, 'Level.sav')):
+        return False
+    return os.path.isdir(os.path.join(path, 'Players'))
+
+
 def set_last_save_path(path: str) -> None:
+    if path and 'pst_xgp_' in path:
+        return
     from i18n import set_config_value
     set_config_value('last_save_path', path)
 

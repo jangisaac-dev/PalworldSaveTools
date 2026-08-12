@@ -13,12 +13,17 @@ from palworld_aio import constants
 from palworld_aio.ui.chrome.styles import TOOLTIP_STYLE
 from palworld_aio.utils import extract_value, safe_nested_get, calculate_max_hp, resolve_name, sav_to_gvasfile, gvasfile_to_sav
 from palworld_aio.inventory.container_ownership import ContainerOwnership
-from .widgets import FramelessDialog
+from .widgets import FramelessDialog, FlowLayout
 from . import data as _data
 from .data import _PAL_STYLESHEET, _ensure_friendship_thresholds
 from .legacy_frame import PalFrame
 from .pal_ops import (
+    _all_passive_skill_keys,
+    _apply_all_skills_raw,
     _export_pal_raw,
+    PAL_SORT_MODES,
+    pal_sort_key,
+    set_pal_slot_index,
     _generate_pal_save_param,
     _get_raw_from_item,
     _import_pal_raw,
@@ -108,6 +113,7 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
             slot.clicked.connect(partial(self._on_party_slot_clicked, i))
             slot.rightClicked.connect(self._on_slot_right_clicked)
             slot.entered.connect(partial(self._on_party_slot_entered, i))
+            slot.slotDropped.connect(self._on_party_slot_dropped)
             slot.left.connect(self._on_party_slot_left)
             party_layout.addWidget(slot)
             self.party_slots.append(slot)
@@ -131,6 +137,22 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
         self.mode_dps_btn.clicked.connect(lambda: self._set_palbox_mode('dps'))
         mode_bar.addWidget(self.mode_box_btn)
         mode_bar.addWidget(self.mode_dps_btn)
+        mode_bar.addStretch()
+        self.prev_box_btn = QPushButton('◀')
+        self.prev_box_btn.setObjectName('navBtn')
+        self.prev_box_btn.setFixedSize(32, 28)
+        self.prev_box_btn.clicked.connect(self._prev_box)
+        self.next_box_btn = QPushButton('▶')
+        self.next_box_btn.setObjectName('navBtn')
+        self.next_box_btn.setFixedSize(32, 28)
+        self.next_box_btn.clicked.connect(self._next_box)
+        self.box_label = QLabel(t('pal_editor.box', n=1) if t else 'Box 1')
+        self.box_label.setObjectName('boxHeader')
+        self.box_label.setFixedWidth(110)
+        self.box_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        mode_bar.addWidget(self.box_label)
+        mode_bar.addWidget(self.prev_box_btn)
+        mode_bar.addWidget(self.next_box_btn)
         self.multi_toolbar = QFrame()
         self.multi_toolbar.setObjectName('multiToolbar')
         self.multi_toolbar.setStyleSheet('QFrame#multiToolbar { background: transparent; border: none; }')
@@ -140,9 +162,9 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
         mt_layout.setSpacing(4)
         self.multi_count_label = QLabel()
         self.multi_count_label.setStyleSheet('font-size: 11px; font-weight: 700; color: #38BDF8; background: transparent; border: none; padding: 0 4px;')
-        mt_layout.addWidget(self.multi_count_label)
         for btn_cfg in [('multi_max_btn', 'pal_editor.bulk_max_btn', self._on_bulk_max_selected, '#A78BFA', '#A78BFA'),
                          ('multi_buff_btn', 'pal_editor.bulk_max_buff_btn', self._on_bulk_max_buff_selected, '#F97316', '#F97316'),
+                         ('multi_skills_btn', 'pal_editor.bulk_skills_btn', self._on_bulk_all_skills_selected, '#F59E0B', '#F59E0B'),
                          ('multi_heal_btn', 'pal_editor.bulk_heal_btn', self._on_bulk_heal_selected, '#4ADE80', '#4ADE80'),
                          ('multi_rename_btn', 'pal_editor.bulk_rename_btn', self._on_bulk_rename_selected, '#FBBF24', '#FBBF24'),
                          ('multi_delete_btn', 'pal_editor.bulk_delete_btn', self._on_bulk_delete_selected, '#FB7185', '#FB7185')]:
@@ -160,18 +182,12 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
         deselect_btn.setStyleSheet('QPushButton { background: rgba(255,255,255,0.05); color: #9CA3AF; border: 1px solid rgba(255,255,255,0.1); border-radius: 4px; padding: 2px 8px; font-weight: 600; font-size: 10px; } QPushButton:hover { background: rgba(255,255,255,0.1); color: #FFFFFF; }')
         deselect_btn.clicked.connect(self._clear_multi_selection)
         mt_layout.addWidget(deselect_btn)
-        mode_bar.addWidget(self.multi_toolbar)
-        mode_bar.addStretch()
+        mt_layout.addWidget(self.multi_count_label)
         palbox_layout.addLayout(mode_bar)
         self._update_mode_buttons()
-        header_row = QHBoxLayout()
+        header_row = FlowLayout()
         header_row.setSpacing(6)
-        self.box_label = QLabel(t('pal_editor.box', n=1) if t else 'Box 1')
-        self.box_label.setObjectName('boxHeader')
-        self.box_label.setFixedWidth(110)
-        self.box_label.setAlignment(Qt.AlignCenter)
-        header_row.addWidget(self.box_label)
-        header_row.addStretch()
+        header_row.addWidget(self.multi_toolbar)
         self.restore_all_btn = QPushButton(t('edit_pals.restore_all'))
         self.restore_all_btn.setFixedHeight(24)
         self.restore_all_btn.setStyleSheet('QPushButton { background: rgba(16,185,129,0.12); color: #4ADE80; border: 1px solid rgba(16,185,129,0.25); border-radius: 5px; padding: 4px 10px; font-weight: 600; font-size: 10px; } QPushButton:hover { background: rgba(16,185,129,0.25); border-color: rgba(16,185,129,0.5); color: #FFFFFF; }')
@@ -191,7 +207,27 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
         self.max_buff_all_btn.setToolTip(t('edit_pals.tooltip.max_buff'))
         self.max_buff_all_btn.clicked.connect(self._max_buff_all_pals)
         header_row.addWidget(self.max_buff_all_btn)
-        header_row.addSpacing(4)
+        self.all_skills_all_btn = QPushButton(t('edit_pals.all_skills_all'))
+        self.all_skills_all_btn.setFixedHeight(24)
+        self.all_skills_all_btn.setStyleSheet('QPushButton { background: rgba(245,158,11,0.12); color: #F59E0B; border: 1px solid rgba(245,158,11,0.25); border-radius: 5px; padding: 4px 10px; font-weight: 600; font-size: 10px; } QPushButton:hover { background: rgba(245,158,11,0.25); border-color: rgba(245,158,11,0.5); color: #FFFFFF; }')
+        self.all_skills_all_btn.setCursor(Qt.PointingHandCursor)
+        self.all_skills_all_btn.setToolTip(t('edit_pals.all_skills_all_hint'))
+        self.all_skills_all_btn.clicked.connect(self._all_skills_all_pals)
+        header_row.addWidget(self.all_skills_all_btn)
+        self.sort_btn = QPushButton(t('edit_pals.sort_btn'))
+        self.sort_btn.setFixedHeight(24)
+        self.sort_btn.setStyleSheet('QPushButton { background: rgba(148,163,184,0.12); color: #94A3B8; border: 1px solid rgba(148,163,184,0.25); border-radius: 5px; padding: 4px 10px; font-weight: 600; font-size: 10px; } QPushButton:hover { background: rgba(148,163,184,0.25); border-color: rgba(148,163,184,0.5); color: #FFFFFF; }')
+        self.sort_btn.setCursor(Qt.PointingHandCursor)
+        self.sort_btn.setToolTip(t('edit_pals.sort_hint'))
+        self.sort_btn.clicked.connect(self._on_sort_clicked)
+        header_row.addWidget(self.sort_btn)
+        self.select_all_btn = QPushButton(t('pal_editor.select_all_btn'))
+        self.select_all_btn.setFixedHeight(24)
+        self.select_all_btn.setStyleSheet('QPushButton { background: rgba(56,189,248,0.12); color: #38BDF8; border: 1px solid rgba(56,189,248,0.25); border-radius: 5px; padding: 4px 10px; font-weight: 600; font-size: 10px; } QPushButton:hover { background: rgba(56,189,248,0.25); border-color: rgba(56,189,248,0.5); color: #FFFFFF; }')
+        self.select_all_btn.setCursor(Qt.PointingHandCursor)
+        self.select_all_btn.setToolTip(t('pal_editor.select_all_hint'))
+        self.select_all_btn.clicked.connect(self._on_select_all)
+        header_row.addWidget(self.select_all_btn)
         self.bulk_clone_btn = QPushButton(t('edit_pals.bulk_clone') if t else 'Bulk Clone')
         self.bulk_clone_btn.setFixedHeight(24)
         self.bulk_clone_btn.setStyleSheet('QPushButton { background: rgba(56,189,248,0.12); color: #38BDF8; border: 1px solid rgba(56,189,248,0.25); border-radius: 5px; padding: 4px 10px; font-weight: 600; font-size: 10px; } QPushButton:hover { background: rgba(56,189,248,0.25); border-color: rgba(56,189,248,0.5); color: #FFFFFF; }')
@@ -204,18 +240,8 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
         self.bulk_delete_btn.setCursor(Qt.PointingHandCursor)
         self.bulk_delete_btn.clicked.connect(self._open_bulk_delete)
         header_row.addWidget(self.bulk_delete_btn)
-        header_row.addSpacing(8)
-        self.prev_box_btn = QPushButton('◀')
-        self.prev_box_btn.setObjectName('navBtn')
-        self.prev_box_btn.setFixedSize(32, 28)
-        self.prev_box_btn.clicked.connect(self._prev_box)
-        header_row.addWidget(self.prev_box_btn)
-        self.next_box_btn = QPushButton('▶')
-        self.next_box_btn.setObjectName('navBtn')
-        self.next_box_btn.setFixedSize(32, 28)
-        self.next_box_btn.clicked.connect(self._next_box)
-        header_row.addWidget(self.next_box_btn)
         palbox_layout.addLayout(header_row)
+        self._palbox_layout = palbox_layout
         self.grid_scroll = QScrollArea()
         self.grid_scroll.setWidgetResizable(True)
         self.grid_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -238,6 +264,7 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
                 slot.clicked.connect(partial(self._on_palbox_slot_clicked, idx))
                 slot.rightClicked.connect(self._on_slot_right_clicked)
                 slot.entered.connect(partial(self._on_palbox_slot_entered, idx))
+                slot.slotDropped.connect(self._on_palbox_slot_dropped)
                 slot.left.connect(self._on_palbox_slot_left)
                 self.grid_layout.addWidget(slot, row, col)
                 self.palbox_slots.append(slot)
@@ -510,7 +537,9 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
     def _on_palbox_slot_left(self):
         self.pal_info.clear_hover()
     def _on_slot_right_clicked(self, slot_index, action):
-        self._clear_multi_selection()
+        selected_before = self._gather_selected_pals()
+        if action not in ('clone_bulk', 'clone'):
+            self._clear_multi_selection()
         sender = self.sender()
         is_party = sender in self.party_slots
         is_dps = (not is_party) and self._palbox_mode == 'dps'
@@ -598,10 +627,16 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
                 self._bulk_sync_all_pal(raw)
         elif action == 'clone':
             if raw:
-                if is_dps:
+                if len(selected_before) > 1:
+                    self._clone_selected_once(selected_before, is_party)
+                elif is_dps:
                     self._clone_dps_pal(slot_index)
                 else:
                     self._clone_pal(sender)
+        elif action == 'clone_bulk':
+            if raw:
+                pals = selected_before or ([sender.pal_data] if sender.pal_data else [])
+                self._clone_bulk(pals, is_party)
         elif action == 'export_pal':
             if raw:
                 self._export_pal(sender)
@@ -616,6 +651,28 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
             self._bulk_heal_pal(sender)
         elif action == 'bulk_max_buff':
             self._bulk_max_buff_pal(sender)
+    def _clear_dps_slot(self, abs_idx):
+        if not self.dps_gvas:
+            return
+        arr = self.dps_gvas.properties.get('SaveParameterArray', {}).get('value', {}).get('values', [])
+        if abs_idx >= len(arr) or not isinstance(arr[abs_idx], dict):
+            return
+        sp = arr[abs_idx].get('SaveParameter', {}).get('value', {})
+        if isinstance(sp, dict):
+            for k in list(sp.keys()):
+                if k != 'SlotId':
+                    del sp[k]
+            sp['CharacterID'] = {'id': None, 'type': 'NameProperty', 'value': 'None'}
+            sp['Level'] = {'id': None, 'type': 'ByteProperty', 'value': {'type': 'None', 'value': 1}}
+        inst = arr[abs_idx].get('InstanceId')
+        if isinstance(inst, dict):
+            empty_guid = '00000000-0000-0000-0000-000000000000'
+            inst_val = inst.get('value', {})
+            if isinstance(inst_val, dict):
+                inst_val['PlayerUId'] = {'struct_type': 'Guid', 'struct_id': empty_guid, 'id': None, 'value': empty_guid, 'type': 'StructProperty'}
+                inst_val['InstanceId'] = {'struct_type': 'Guid', 'struct_id': empty_guid, 'id': None, 'value': empty_guid, 'type': 'StructProperty'}
+                inst_val['DebugName'] = {'id': None, 'type': 'StrProperty', 'value': ''}
+
     def _delete_dps_pal(self, slot_index):
         abs_idx = (self.current_box_index - 1) * 30 + slot_index
         target = self.dps_pals.get(abs_idx)
@@ -625,22 +682,7 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
         reply = show_question(self, t('edit_pals.confirm_delete'), 'Delete this DPS pal?')
         if not reply:
             return
-        for k in list(raw.keys()):
-            if k != 'SlotId':
-                del raw[k]
-        raw['CharacterID'] = {'id': None, 'type': 'NameProperty', 'value': 'None'}
-        raw['Level'] = {'id': None, 'type': 'ByteProperty', 'value': {'type': 'None', 'value': 1}}
-        if self.dps_gvas:
-            arr = self.dps_gvas.properties.get('SaveParameterArray', {}).get('value', {}).get('values', [])
-            if abs_idx < len(arr) and isinstance(arr[abs_idx], dict):
-                inst = arr[abs_idx].get('InstanceId')
-                if isinstance(inst, dict):
-                    empty_guid = '00000000-0000-0000-0000-000000000000'
-                    inst_val = inst.get('value', {})
-                    if isinstance(inst_val, dict):
-                        inst_val['PlayerUId'] = {'struct_type': 'Guid', 'struct_id': empty_guid, 'id': None, 'value': empty_guid, 'type': 'StructProperty'}
-                        inst_val['InstanceId'] = {'struct_type': 'Guid', 'struct_id': empty_guid, 'id': None, 'value': empty_guid, 'type': 'StructProperty'}
-                        inst_val['DebugName'] = {'id': None, 'type': 'StrProperty', 'value': ''}
+        self._clear_dps_slot(abs_idx)
         del self.dps_pals[abs_idx]
         self.palbox_slots[slot_index].pal_data = None
         self.palbox_slots[slot_index].update_display()
@@ -683,15 +725,11 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
         if not source_raw:
             return
         import copy
-        empty_idx = None
         start = (self.current_box_index - 1) * 30
-        for offset in range(30):
-            ai = start + offset
-            if ai not in self.dps_pals:
-                empty_idx = ai
-                break
+        order = list(range(start, self.dps_total_slots)) + list(range(0, min(start, self.dps_total_slots)))
+        empty_idx = next((i for i in order if i not in self.dps_pals), None)
         if empty_idx is None:
-            show_warning(self, 'Clone', 'No empty DPS slot on this page.')
+            show_warning(self, t('edit_pals.ctx.clone'), t('edit_pals.clone_storage_full'))
             return
         new_raw = copy.deepcopy(source_raw)
         from palworld_aio.managers.func_manager import _restore_one_pal
@@ -701,7 +739,8 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
         clone_nick = creation_nickname(src_nick or (resolve_name(src_cid, PalFrame._NAMEMAP) or src_cid))
         if clone_nick:
             new_raw['NickName'] = {'id': None, 'type': 'StrProperty', 'value': clone_nick}
-        empty_slot = empty_idx - start
+        self.current_box_index = empty_idx // 30 + 1
+        empty_slot = empty_idx % 30
         if self.dps_gvas:
             arr = self.dps_gvas.properties.get('SaveParameterArray', {}).get('value', {}).get('values', [])
             if empty_idx < len(arr) and isinstance(arr[empty_idx], dict):
@@ -716,9 +755,10 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
                 self.dps_pals[empty_idx] = wrapper
                 self.palbox_slots[empty_slot].pal_data = wrapper
                 self.palbox_slots[empty_slot].update_display()
-                show_information(self, 'Clone Pal', 'DPS pal cloned successfully.')
                 self._mark_dps_modified()
+                self._update_palbox_page()
                 self._update_box_label()
+                show_information(self, t('edit_pals.ctx.clone'), t('edit_pals.clone_done_slot', slot=empty_idx + 1))
         else:
             show_warning(self, 'Clone', 'DPS data not loaded.')
             return
@@ -799,31 +839,21 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
             return
         cid = extract_value(source_raw, 'CharacterID', '')
         nick = extract_value(source_raw, 'NickName', '') or ''
-        abs_index = None
         if is_party:
-            used = set(self.party_pals.keys())
-            for i in range(5):
-                if i not in used:
-                    abs_index = i
-                    break
-            if abs_index is None:
-                show_warning(self, 'Clone', 'Party is full.')
-                return
+            total = len(self.party_slots) or 5
+            abs_index = next((i for i in range(total) if i not in self.party_pals), None)
             container_id = self.party_container
         else:
+            total = max(getattr(self, 'total_slots', 960), 30)
             start = (self.current_box_index - 1) * 30
-            used_page = set()
-            for k in self.palbox_pal_dict:
-                if start <= k < start + 30:
-                    used_page.add(k - start)
-            for i in range(30):
-                if i not in used_page:
-                    abs_index = start + i
-                    break
-            if abs_index is None:
-                show_warning(self, 'Clone', 'This box is full.')
-                return
+            if not 0 <= start < total:
+                start = 0
+            order = list(range(start, total)) + list(range(0, start))
+            abs_index = next((i for i in order if i not in self.palbox_pal_dict), None)
             container_id = self.palbox_container
+        if abs_index is None:
+            show_warning(self, t('edit_pals.ctx.clone'), t('edit_pals.clone_storage_full'))
+            return
         if not container_id:
             return
         owner_uid = self.player_uid
@@ -870,7 +900,9 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
             self._update_party_slots()
         else:
             self.palbox_pal_dict[abs_index] = new_pal
+            self.current_box_index = abs_index // 30 + 1
             self._update_palbox_page()
+            self._update_box_label()
         self._clear_party_highlight()
         self._clear_palbox_highlight()
         self.selected_pal_slot = None
@@ -878,6 +910,253 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
         self._update_dashboard_stats()
         self._increment_pal_count()
         show_information(self, 'Clone Pal', 'Pal cloned successfully.')
+    def _on_party_slot_dropped(self, src_idx, dst_idx):
+        if self._move_container_pal(self.party_pals, self.party_container, src_idx, dst_idx):
+            self._after_slot_move()
+
+    def _on_palbox_slot_dropped(self, src_rel, dst_rel):
+        start = (self.current_box_index - 1) * 30
+        src, dst = start + src_rel, start + dst_rel
+        if self._palbox_mode == 'dps':
+            moved = self._swap_dps_slots(src, dst)
+        else:
+            moved = self._move_container_pal(self.palbox_pal_dict, self.palbox_container, src, dst)
+        if moved:
+            if self._palbox_mode == 'dps':
+                self._mark_dps_modified()
+            self._after_slot_move()
+
+    def _after_slot_move(self):
+        self._clear_multi_selection()
+        self._clicked_pal = None
+        self.selected_pal_slot = None
+        self.pal_info.set_clicked_pal(None)
+        self._update_party_slots()
+        self._update_palbox_page()
+        self._update_box_label()
+        constants.dirty = True
+
+    def _container_slot_entries(self, container_id):
+        if not container_id or not constants.loaded_level_json:
+            return []
+        target = str(container_id).replace('-', '').lower()
+        wsd = constants.loaded_level_json['properties']['worldSaveData']['value']
+        for cont in safe_nested_get(wsd, ['CharacterContainerSaveData', 'value'], []) or []:
+            cid = safe_nested_get(cont, ['key', 'ID', 'value'])
+            if cid and str(cid).replace('-', '').lower() == target:
+                return safe_nested_get(cont, ['value', 'Slots', 'value', 'values'], []) or []
+        return []
+
+    def _move_container_pal(self, pal_dict, container_id, src, dst):
+        if src == dst or src not in pal_dict:
+            return False
+        src_pal = pal_dict[src]
+        dst_pal = pal_dict.get(dst)
+        moves = {self._instance_key(src_pal): dst}
+        if dst_pal is not None:
+            moves[self._instance_key(dst_pal)] = src
+        for entry in self._container_slot_entries(container_id):
+            inst = safe_nested_get(entry, ['RawData', 'value', 'instance_id'])
+            key = str(inst).replace('-', '').lower() if inst else ''
+            if key in moves:
+                si = entry.get('SlotIndex')
+                if isinstance(si, dict):
+                    si['value'] = moves[key]
+        for pal, new_idx in ((src_pal, dst), (dst_pal, src)):
+            if pal is None:
+                continue
+            raw = _get_raw_from_item(pal)
+            si = safe_nested_get(raw, ['SlotId', 'value', 'SlotIndex'])
+            if isinstance(si, dict):
+                si['value'] = new_idx
+        pal_dict[dst] = src_pal
+        if dst_pal is not None:
+            pal_dict[src] = dst_pal
+        else:
+            pal_dict.pop(src, None)
+        return True
+
+    @staticmethod
+    def _instance_key(pal):
+        inst = safe_nested_get(pal, ['key', 'InstanceId', 'value'])
+        return str(inst).replace('-', '').lower() if inst else ''
+
+    def _swap_dps_slots(self, a, b):
+        if a == b or not self.dps_gvas:
+            return False
+        arr = self.dps_gvas.properties.get('SaveParameterArray', {}).get('value', {}).get('values', [])
+        if not (0 <= a < len(arr) and 0 <= b < len(arr)):
+            return False
+        arr[a], arr[b] = arr[b], arr[a]
+        for idx in (a, b):
+            sp = arr[idx].get('SaveParameter', {}).get('value', {})
+            cid = extract_value(sp, 'CharacterID', 'None') if isinstance(sp, dict) else 'None'
+            if not cid or cid == 'None':
+                self.dps_pals.pop(idx, None)
+                continue
+            si = safe_nested_get(sp, ['SlotId', 'value', 'SlotIndex'])
+            if isinstance(si, dict):
+                si['value'] = idx
+            self.dps_pals[idx] = {'data': sp}
+        return True
+
+    def _owner_group_id(self):
+        owner_uid = self.player_uid
+        if not owner_uid or not constants.loaded_level_json:
+            return None
+        wsd = constants.loaded_level_json['properties']['worldSaveData']['value']
+        if 'GroupSaveDataMap' not in wsd:
+            return None
+        owner_norm = owner_uid.replace('-', '').lower()
+        for g in wsd['GroupSaveDataMap']['value']:
+            try:
+                for p in g['value']['RawData']['value'].get('players', []):
+                    if str(p.get('player_uid', '')).replace('-', '').lower() == owner_norm:
+                        return g['value']['RawData']['value'].get('group_id')
+            except Exception:
+                pass
+        return None
+
+    def _clone_raw_into_slot(self, source_raw, abs_index, is_party, group_id):
+        container_id = self.party_container if is_party else self.palbox_container
+        if not container_id:
+            return None
+        cid = extract_value(source_raw, 'CharacterID', '')
+        nick = extract_value(source_raw, 'NickName', '') or ''
+        new_pal = _generate_pal_save_param(cid, nick, self.player_uid, container_id, abs_index, group_id)
+        instance_id = new_pal['key']['InstanceId']['value']
+        new_raw = _get_raw_from_item(new_pal)
+        if new_raw is None:
+            return None
+        for field in source_raw:
+            if field in ('SlotId', 'OwnerPlayerUId'):
+                continue
+            new_raw[field] = copy.deepcopy(source_raw[field])
+        clone_nick = creation_nickname(nick or (resolve_name(cid, PalFrame._NAMEMAP) or cid))
+        if clone_nick:
+            new_raw['NickName'] = {'id': None, 'type': 'StrProperty', 'value': clone_nick}
+        wsd = constants.loaded_level_json['properties']['worldSaveData']['value']
+        wsd['CharacterSaveParameterMap']['value'].append(new_pal)
+        for cont in safe_nested_get(wsd, ['CharacterContainerSaveData', 'value'], []) or []:
+            if safe_nested_get(cont, ['key', 'ID', 'value']) == container_id:
+                slots = safe_nested_get(cont, ['value', 'Slots', 'value', 'values'], [])
+                slots.append({'SlotIndex': {'id': None, 'type': 'IntProperty', 'value': abs_index}, 'RawData': {'array_type': 'ByteProperty', 'id': None, 'value': {'player_uid': '00000000-0000-0000-0000-000000000000', 'instance_id': instance_id, 'permission_tribe_id': 0}, 'custom_type': '.worldSaveData.CharacterContainerSaveData.Value.Slots.Slots.RawData', 'type': 'ArrayProperty'}})
+                break
+        if group_id:
+            _register_pal_instance_to_guild(instance_id, group_id)
+        return new_pal
+
+    def _clone_raw_into_dps(self, source_raw, abs_index):
+        arr = self.dps_gvas.properties.get('SaveParameterArray', {}).get('value', {}).get('values', [])
+        if abs_index >= len(arr) or not isinstance(arr[abs_index], dict):
+            return None
+        new_raw = copy.deepcopy(source_raw)
+        from palworld_aio.managers.func_manager import _restore_one_pal
+        _restore_one_pal(new_raw)
+        cid = extract_value(source_raw, 'CharacterID', '')
+        nick = extract_value(source_raw, 'NickName', '') or ''
+        clone_nick = creation_nickname(nick or (resolve_name(cid, PalFrame._NAMEMAP) or cid))
+        if clone_nick:
+            new_raw['NickName'] = {'id': None, 'type': 'StrProperty', 'value': clone_nick}
+        sp = arr[abs_index].get('SaveParameter', {}).get('value', {})
+        if not isinstance(sp, dict):
+            return None
+        sp.clear()
+        sp.update(new_raw)
+        si = safe_nested_get(sp, ['SlotId', 'value', 'SlotIndex'])
+        if isinstance(si, dict):
+            si['value'] = abs_index
+        inst = arr[abs_index].get('InstanceId', {}).get('value', {})
+        if isinstance(inst, dict):
+            empty = '00000000-0000-0000-0000-000000000000'
+            inst['PlayerUId'] = {'struct_type': 'Guid', 'struct_id': empty, 'id': None, 'value': str(self.player_uid) if self.player_uid else empty, 'type': 'StructProperty'}
+            inst['InstanceId'] = {'struct_type': 'Guid', 'struct_id': empty, 'id': None, 'value': str(uuid.uuid4()), 'type': 'StructProperty'}
+            inst['DebugName'] = {'id': None, 'type': 'StrProperty', 'value': ''}
+        return {'data': sp}
+
+    def _free_slot_count(self, is_party, is_dps):
+        if is_dps:
+            return max(0, self.dps_total_slots - len(self.dps_pals))
+        if is_party:
+            return max(0, (len(self.party_slots) or 5) - len(self.party_pals))
+        return max(0, max(self.total_slots, 30) - len(self.palbox_pal_dict))
+
+    def _clone_bulk(self, pals, is_party):
+        if not pals:
+            return
+        is_dps = self._palbox_mode == 'dps'
+        free = self._free_slot_count(is_party, is_dps)
+        if free < 1:
+            show_warning(self, t('edit_pals.ctx.clone_bulk'), t('edit_pals.clone_bulk_full'))
+            return
+        from .create_dialogs import CloneBulkDialog
+        counts = CloneBulkDialog.ask(pals, free, self)
+        if not counts:
+            return
+        self._clone_pals_counts(pals, counts, is_party, t('edit_pals.ctx.clone_bulk'))
+
+    def _clone_selected_once(self, pals, is_party):
+        if not pals:
+            return
+        is_dps = self._palbox_mode == 'dps'
+        if self._free_slot_count(is_party, is_dps) < 1:
+            show_warning(self, t('edit_pals.ctx.clone'), t('edit_pals.clone_bulk_full'))
+            return
+        self._clone_pals_counts(pals, [1] * len(pals), is_party, t('edit_pals.ctx.clone'))
+
+    def _clone_pals_counts(self, pals, counts, is_party, title):
+        is_dps = self._palbox_mode == 'dps'
+        group_id = None if is_dps else self._owner_group_id()
+        made = 0
+        out_of_space = False
+        for pal, count in zip(pals, counts):
+            source_raw = _get_raw_from_item(pal)
+            if not source_raw or count < 1:
+                continue
+            source_raw = copy.deepcopy(source_raw)
+            for _ in range(count):
+                if is_dps:
+                    idx = self._next_free_dps_slot(0)
+                    if idx is None:
+                        out_of_space = True
+                        break
+                    made_pal = self._clone_raw_into_dps(source_raw, idx)
+                    if made_pal is None:
+                        out_of_space = True
+                        break
+                    self.dps_pals[idx] = made_pal
+                else:
+                    idx = self._next_free_pal_slot(0, is_party)
+                    if idx is None:
+                        out_of_space = True
+                        break
+                    made_pal = self._clone_raw_into_slot(source_raw, idx, is_party, group_id)
+                    if made_pal is None:
+                        out_of_space = True
+                        break
+                    if is_party:
+                        self.party_pals[idx] = made_pal
+                    else:
+                        self.palbox_pal_dict[idx] = made_pal
+                    self._increment_pal_count()
+                made += 1
+            if out_of_space:
+                break
+        if is_dps:
+            self._mark_dps_modified()
+            self._save_dps(force=True)
+        self._clear_multi_selection()
+        self.selected_pal_slot = None
+        self.pal_info.set_clicked_pal(None)
+        self._update_party_slots()
+        self._update_palbox_page()
+        self._update_box_label()
+        self._update_dashboard_stats()
+        if out_of_space:
+            show_warning(self, title, t('edit_pals.clone_bulk_no_space', count=made))
+        else:
+            show_information(self, title, t('edit_pals.clone_bulk_done', count=made))
+
     def _export_pal(self, sender):
         if not hasattr(sender, 'pal_data') or sender.pal_data is None:
             return
@@ -907,11 +1186,47 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
             with open(file_path, 'w', encoding='utf-8') as f:
                 json.dump(export_data, f, cls=BackupEncoder, indent=2)
         show_information(self, t('edit_pals.export_pal'), t('edit_pals.export_pal.success', path=os.path.basename(file_path)))
+    def _next_free_pal_slot(self, start, is_party):
+        if is_party:
+            total = len(self.party_slots) or 5
+            occupied = self.party_pals
+        else:
+            total = max(self.total_slots, 30)
+            occupied = self.palbox_pal_dict
+        if start < 0 or start >= total:
+            start = 0
+        for abs_idx in list(range(start, total)) + list(range(0, start)):
+            if abs_idx not in occupied:
+                return abs_idx
+        return None
+
+    def _next_free_dps_slot(self, start):
+        total = self.dps_total_slots
+        if total <= 0:
+            return None
+        if start < 0 or start >= total:
+            start = 0
+        for abs_idx in list(range(start, total)) + list(range(0, start)):
+            if abs_idx not in self.dps_pals:
+                return abs_idx
+        return None
+
     def _import_pal_to_slot(self, slot_index, is_party):
+        next_slot = slot_index if is_party else (self.current_box_index - 1) * 30 + slot_index
+        occupied = self.party_pals if is_party else self.palbox_pal_dict
+        if next_slot in occupied:
+            show_warning(self, t('edit_pals.import_pal'), t('edit_pals.slot_occupied', slot=slot_index))
+            return
         file_paths, _ = QFileDialog.getOpenFileNames(self, t('edit_pals.import_pal'), '', 'Pal Files (*.pstpal *.json)')
         if not file_paths:
             return
+        imported_count = 0
+        out_of_space = False
         for file_path in file_paths:
+            abs_index = self._next_free_pal_slot(next_slot, is_party)
+            if abs_index is None:
+                out_of_space = True
+                break
             try:
                 if file_path.endswith('.pstpal'):
                     imported_raw = _import_pal_raw(file_path)
@@ -926,17 +1241,7 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
                 show_warning(self, t('edit_pals.import_pal'), f"Invalid pal file: {os.path.basename(file_path)}")
                 continue
             nick = extract_value(imported_raw, 'NickName', '') or ''
-            abs_index = slot_index if is_party else (self.current_box_index - 1) * 30 + slot_index
-            if is_party:
-                if slot_index in self.party_pals:
-                    show_warning(self, t('edit_pals.import_pal'), t('edit_pals.slot_occupied', slot=slot_index))
-                    continue
-                container_id = self.party_container
-            else:
-                if abs_index in self.palbox_pal_dict:
-                    show_warning(self, t('edit_pals.import_pal'), t('edit_pals.slot_occupied', slot=slot_index))
-                    continue
-                container_id = self.palbox_container
+            container_id = self.party_container if is_party else self.palbox_container
             if not container_id:
                 show_warning(self, t('edit_pals.import_pal'), 'No container ID')
                 return
@@ -978,6 +1283,8 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
                 self.party_pals[abs_index] = new_pal
             else:
                 self.palbox_pal_dict[abs_index] = new_pal
+            imported_count += 1
+            next_slot = abs_index + 1
         self._update_party_slots()
         self._update_palbox_page()
         self._clear_party_highlight()
@@ -985,8 +1292,12 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
         self.selected_pal_slot = None
         self.pal_info.set_clicked_pal(None)
         self._update_dashboard_stats()
-        self._increment_pal_count()
-        show_information(self, t('edit_pals.import_pal'), t('edit_pals.import_pal.success', count=len(file_paths)))
+        for _ in range(imported_count):
+            self._increment_pal_count()
+        if out_of_space:
+            show_warning(self, t('edit_pals.import_pal'), t('edit_pals.import_pal_no_space', count=imported_count))
+        else:
+            show_information(self, t('edit_pals.import_pal'), t('edit_pals.import_pal.success', count=imported_count))
     def _import_pal_to_dps_slot(self, slot_index):
         abs_idx = (self.current_box_index - 1) * 30 + slot_index
         if abs_idx in self.dps_pals:
@@ -995,7 +1306,14 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
         file_paths, _ = QFileDialog.getOpenFileNames(self, t('edit_pals.import_pal'), '', 'Pal Files (*.pstpal *.json)')
         if not file_paths:
             return
+        next_slot = abs_idx
+        imported_count = 0
+        out_of_space = False
         for file_path in file_paths:
+            target = self._next_free_dps_slot(next_slot)
+            if target is None:
+                out_of_space = True
+                break
             try:
                 if file_path.endswith('.pstpal'):
                     imported_raw = _import_pal_raw(file_path)
@@ -1010,25 +1328,27 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
                 show_warning(self, t('edit_pals.import_pal'), f"Invalid pal file: {os.path.basename(file_path)}")
                 continue
             arr = self.dps_gvas.properties.get('SaveParameterArray', {}).get('value', {}).get('values', [])
-            if abs_idx >= len(arr) or not isinstance(arr[abs_idx], dict):
+            if target >= len(arr) or not isinstance(arr[target], dict):
                 continue
-            sp = arr[abs_idx].get('SaveParameter', {}).get('value', {})
+            sp = arr[target].get('SaveParameter', {}).get('value', {})
             sp.clear()
             sp.update(copy.deepcopy(imported_raw))
-            inst = arr[abs_idx].get('InstanceId', {}).get('value', {})
+            inst = arr[target].get('InstanceId', {}).get('value', {})
             inst['PlayerUId'] = {'struct_type': 'Guid', 'struct_id': '00000000-0000-0000-0000-000000000000', 'id': None, 'value': str(self.player_uid) if self.player_uid else '00000000-0000-0000-0000-000000000000', 'type': 'StructProperty'}
             inst['InstanceId'] = {'struct_type': 'Guid', 'struct_id': '00000000-0000-0000-0000-000000000000', 'id': None, 'value': str(uuid.uuid4()), 'type': 'StructProperty'}
             inst['DebugName'] = {'id': None, 'type': 'StrProperty', 'value': ''}
             from palworld_aio.managers.func_manager import _restore_one_pal
             _restore_one_pal(sp)
-            wrapper = {'data': sp}
-            self.dps_pals[abs_idx] = wrapper
-            self.palbox_slots[slot_index].pal_data = wrapper
-            self.palbox_slots[slot_index].update_display()
+            self.dps_pals[target] = {'data': sp}
+            imported_count += 1
+            next_slot = target + 1
             self._mark_dps_modified()
         self._update_palbox_page()
         self._update_box_label()
-        show_information(self, t('edit_pals.import_pal'), t('edit_pals.import_pal.success', count=len(file_paths)))
+        if out_of_space:
+            show_warning(self, t('edit_pals.import_pal'), t('edit_pals.import_pal_no_space', count=imported_count))
+        else:
+            show_information(self, t('edit_pals.import_pal'), t('edit_pals.import_pal.success', count=imported_count))
     def _restore_all_pals(self):
         reply = show_question(self, t('edit_pals.ctx.bulk_heal'), t('edit_pals.restore_all_confirm'))
         if not reply:
@@ -1342,7 +1662,20 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
                 rel = abs_idx % 30
                 if page == self.current_box_index and rel < len(self.palbox_slots):
                     self.palbox_slots[rel].set_selected_multi(True)
+        self._reapply_selected_highlight()
         self._update_multi_toolbar()
+    def _reapply_selected_highlight(self):
+        if not self.selected_pal_slot:
+            return
+        stype, idx = self.selected_pal_slot
+        if stype == 'party':
+            if 0 <= idx < len(self.party_slots):
+                self.party_slots[idx].set_selected(True)
+        elif stype in ('palbox', 'dps'):
+            if (idx // 30) + 1 == self.current_box_index:
+                rel = idx % 30
+                if 0 <= rel < len(self.palbox_slots):
+                    self.palbox_slots[rel].set_selected(True)
     def _update_multi_toolbar(self):
         count = len(self._multi_selected)
         if self.selected_pal_slot:
@@ -1354,14 +1687,191 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
             self.multi_toolbar.setVisible(True)
             self.restore_all_btn.setVisible(False)
             self.max_all_btn.setVisible(False)
+            self.max_buff_all_btn.setVisible(False)
+            self.all_skills_all_btn.setVisible(False)
+            self.sort_btn.setVisible(False)
+            self.select_all_btn.setVisible(False)
             self.bulk_clone_btn.setVisible(False)
             self.bulk_delete_btn.setVisible(False)
         else:
             self.multi_toolbar.setVisible(False)
             self.restore_all_btn.setVisible(True)
             self.max_all_btn.setVisible(True)
+            self.max_buff_all_btn.setVisible(True)
+            self.all_skills_all_btn.setVisible(True)
+            self.sort_btn.setVisible(True)
+            self.select_all_btn.setVisible(True)
             self.bulk_clone_btn.setVisible(True)
             self.bulk_delete_btn.setVisible(True)
+        if hasattr(self, '_palbox_layout'):
+            self._palbox_layout.invalidate()
+            self._palbox_layout.activate()
+    def _on_sort_clicked(self):
+        source = self.dps_pals if self._palbox_mode == 'dps' else self.palbox_pal_dict
+        if not source:
+            return
+        from palworld_aio.widgets.scrollable_context_menu import ScrollableContextMenu
+        popup = ScrollableContextMenu(self)
+        for key, label_key in PAL_SORT_MODES:
+            popup.add_item(key, t(label_key))
+        mode = popup.exec_(self.sort_btn.mapToGlobal(self.sort_btn.rect().bottomLeft()))
+        if not mode:
+            return
+        if self._palbox_mode == 'dps':
+            count = self._sort_dps(mode)
+        else:
+            count = self._sort_palbox(mode)
+        self._clear_multi_selection()
+        self._clicked_pal = None
+        self.selected_pal_slot = None
+        self.pal_info.set_clicked_pal(None)
+        self.current_box_index = 1
+        self._update_palbox_page()
+        self._update_box_label()
+        if count:
+            show_information(self, t('edit_pals.sort_btn'), t('edit_pals.sort_done', count=count))
+
+    def _sort_palbox(self, mode):
+        items = [self.palbox_pal_dict[i] for i in sorted(self.palbox_pal_dict)]
+        items = [it for it in items if isinstance(_get_raw_from_item(it), dict)]
+        if not items:
+            return 0
+        items.sort(key=lambda it: pal_sort_key(_get_raw_from_item(it), mode))
+        new_index_by_instance = {}
+        for new_idx, item in enumerate(items):
+            raw = _get_raw_from_item(item)
+            set_pal_slot_index(raw, new_idx)
+            inst = safe_nested_get(item, ['key', 'InstanceId', 'value'])
+            if inst:
+                new_index_by_instance[str(inst).replace('-', '').lower()] = new_idx
+        target = str(self.palbox_container).replace('-', '').lower() if self.palbox_container else ''
+        if target and constants.loaded_level_json:
+            wsd = constants.loaded_level_json['properties']['worldSaveData']['value']
+            for cont in safe_nested_get(wsd, ['CharacterContainerSaveData', 'value'], []) or []:
+                cid = safe_nested_get(cont, ['key', 'ID', 'value'])
+                if not cid or str(cid).replace('-', '').lower() != target:
+                    continue
+                slots = safe_nested_get(cont, ['value', 'Slots', 'value', 'values'], []) or []
+                for slot_entry in slots:
+                    inst = safe_nested_get(slot_entry, ['RawData', 'value', 'instance_id'])
+                    key = str(inst).replace('-', '').lower() if inst else ''
+                    new_idx = new_index_by_instance.get(key)
+                    if new_idx is None:
+                        continue
+                    si = slot_entry.get('SlotIndex')
+                    if isinstance(si, dict):
+                        si['value'] = new_idx
+                break
+        self.palbox_pal_dict = {i: item for i, item in enumerate(items)}
+        return len(items)
+
+    def _sort_dps(self, mode):
+        if not self.dps_gvas:
+            return 0
+        arr = self.dps_gvas.properties.get('SaveParameterArray', {}).get('value', {}).get('values', [])
+        if not arr:
+            return 0
+        entries = []
+        for abs_idx in sorted(self.dps_pals):
+            raw = _get_raw_from_item(self.dps_pals[abs_idx])
+            if not isinstance(raw, dict):
+                continue
+            inst = None
+            if abs_idx < len(arr) and isinstance(arr[abs_idx], dict):
+                inst = copy.deepcopy(arr[abs_idx].get('InstanceId'))
+            entries.append((copy.deepcopy(raw), inst))
+        if not entries:
+            return 0
+        entries.sort(key=lambda e: pal_sort_key(e[0], mode))
+        for idx in range(len(arr)):
+            self._clear_dps_slot(idx)
+        self.dps_pals = {}
+        placed = 0
+        for idx, (raw, inst) in enumerate(entries):
+            if idx >= len(arr) or not isinstance(arr[idx], dict):
+                break
+            sp = arr[idx].get('SaveParameter', {}).get('value', {})
+            if not isinstance(sp, dict):
+                continue
+            sp.clear()
+            sp.update(raw)
+            set_pal_slot_index(sp, idx)
+            if inst is not None:
+                arr[idx]['InstanceId'] = inst
+            self.dps_pals[idx] = {'data': sp}
+            placed += 1
+        self._mark_dps_modified()
+        self._save_dps(force=True)
+        return placed
+
+    def _on_select_all(self):
+        slot_type = 'dps' if self._palbox_mode == 'dps' else 'palbox'
+        source = self.dps_pals if slot_type == 'dps' else self.palbox_pal_dict
+        all_keys = {(slot_type, abs_idx) for abs_idx in source}
+        if not all_keys:
+            return
+        if all_keys.issubset(self._multi_selected):
+            self._clear_multi_selection()
+            return
+        self._multi_selected = set(all_keys)
+        self._multi_select_anchor = None
+        for slot in self.party_slots:
+            slot.set_selected_multi(False)
+        for slot in self.palbox_slots:
+            slot.set_selected_multi(False)
+        self._reapply_multi_highlights()
+
+    def _apply_all_skills_to(self, pals):
+        cheat = PalFrame._cheat_mode
+        key = 'edit_pals.all_skills_all_confirm_cheat' if cheat else 'edit_pals.all_skills_all_confirm'
+        if not show_question(self, t('edit_pals.all_skills_all'), t(key, n=len(pals))):
+            return None
+        passive_keys = _all_passive_skill_keys() if cheat else None
+        count = 0
+        for pi in pals:
+            tr = _get_raw_from_item(pi)
+            if not tr:
+                continue
+            try:
+                _apply_all_skills_raw(tr, passive_keys)
+            except Exception as e:
+                print(f'All-skills error: {e}')
+                continue
+            count += 1
+        return count
+
+    def _finish_all_skills(self, count):
+        self._update_party_slots()
+        self._update_palbox_page()
+        self.pal_info._refresh()
+        if self.dps_pals:
+            self._save_dps(force=True)
+        show_information(self, t('edit_pals.all_skills_all'), t('edit_pals.all_skills_all_done', count=count))
+
+    def _on_bulk_all_skills_selected(self):
+        pals = self._gather_selected_pals()
+        if not pals:
+            return
+        count = self._apply_all_skills_to(pals)
+        if count is None:
+            return
+        self._clear_multi_selection()
+        self._finish_all_skills(count)
+
+    def _all_skills_all_pals(self):
+        pals = list(self.party_pals.values())
+        for i in sorted(self.palbox_pal_dict.keys()):
+            pals.append(self.palbox_pal_dict[i])
+        if self.dps_pals:
+            for pi in self.dps_pals.values():
+                pals.append(pi)
+        if not pals:
+            return
+        count = self._apply_all_skills_to(pals)
+        if count is None:
+            return
+        self._finish_all_skills(count)
+
     def _on_bulk_delete_selected(self):
         pals = self._gather_selected_pals()
         if not pals:
@@ -1401,19 +1911,9 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
             self.palbox_pal_dict.pop(abs_idx, None)
         for abs_idx in removed_dps:
             self.dps_pals.pop(abs_idx, None)
-            if self.dps_gvas:
-                arr = self.dps_gvas.properties.get('SaveParameterArray', {}).get('value', {}).get('values', [])
-                if abs_idx < len(arr) and isinstance(arr[abs_idx], dict):
-                    inst = arr[abs_idx].get('InstanceId')
-                    if isinstance(inst, dict):
-                        empty_guid = '00000000-0000-0000-0000-000000000000'
-                        inst_val = inst.get('value', {})
-                        if isinstance(inst_val, dict):
-                            inst_val['PlayerUId'] = {'struct_type': 'Guid', 'struct_id': empty_guid, 'id': None, 'value': empty_guid, 'type': 'StructProperty'}
-                            inst_val['InstanceId'] = {'struct_type': 'Guid', 'struct_id': empty_guid, 'id': None, 'value': empty_guid, 'type': 'StructProperty'}
-                            inst_val['DebugName'] = {'id': None, 'type': 'StrProperty', 'value': ''}
-            if self.dps_pals and hasattr(self, '_save_dps'):
-                self._save_dps(force=True)
+            self._clear_dps_slot(abs_idx)
+        if removed_dps and self.dps_gvas:
+            self._save_dps(force=True)
         self._clear_multi_selection()
         self._clicked_pal = None
         self.selected_pal_slot = None
@@ -1765,6 +2265,15 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
         if hasattr(self, 'max_buff_all_btn'):
             self.max_buff_all_btn.setText(t('edit_pals.max_buff_all'))
             self.max_buff_all_btn.setToolTip(t('edit_pals.tooltip.max_buff'))
+        if hasattr(self, 'all_skills_all_btn'):
+            self.all_skills_all_btn.setText(t('edit_pals.all_skills_all'))
+            self.all_skills_all_btn.setToolTip(t('edit_pals.all_skills_all_hint'))
+        if hasattr(self, 'select_all_btn'):
+            self.select_all_btn.setText(t('pal_editor.select_all_btn'))
+            self.select_all_btn.setToolTip(t('pal_editor.select_all_hint'))
+        if hasattr(self, 'sort_btn'):
+            self.sort_btn.setText(t('edit_pals.sort_btn'))
+            self.sort_btn.setToolTip(t('edit_pals.sort_hint'))
         if hasattr(self, 'bulk_clone_btn'):
             self.bulk_clone_btn.setText(t('edit_pals.bulk_clone') if t else 'Bulk Clone')
         if hasattr(self, 'bulk_delete_btn'):
@@ -1780,6 +2289,8 @@ class PalEditorWidget(QWidget, BulkOperationMixin):
                     btn.setText(t('pal_editor.bulk_max_btn'))
                 elif obj == 'multi_buff_btn':
                     btn.setText(t('pal_editor.bulk_max_buff_btn'))
+                elif obj == 'multi_skills_btn':
+                    btn.setText(t('pal_editor.bulk_skills_btn'))
                 elif obj == 'multi_heal_btn':
                     btn.setText(t('pal_editor.bulk_heal_btn'))
                 elif obj == 'multi_rename_btn':

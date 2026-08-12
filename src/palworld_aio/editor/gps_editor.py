@@ -17,6 +17,8 @@ from palworld_aio.editor.pal_editor.pal_ops import (
     _export_pal_raw, _import_pal_raw, _get_raw_from_item, _toggle_boss_raw,
     _toggle_lucky_raw, _toggle_awake_raw, _toggle_dna_raw, _set_fav_raw,
     _learn_all_skills_raw, _set_work_suitability, creation_nickname,
+    _all_passive_skill_keys, _apply_all_skills_raw,
+    PAL_SORT_MODES, pal_sort_key, set_pal_slot_index,
 )
 from palworld_aio.editor.pal_editor import data as _gps_data
 from palworld_aio.utils import calculate_max_hp, safe_nested_get, resolve_name
@@ -38,12 +40,13 @@ class GpsEditorDialog(FramelessDialog):
         super().__init__('gps_editor.title', parent)
         self.setWindowTitle(t('gps_editor.title') if t else 'Global Pal Storage Editor')
         self.setModal(False)
-        self.setMinimumSize(1080, 640)
+        self.setMinimumSize(1320, 680)
         if hasattr(constants, 'ICON_PATH') and constants.ICON_PATH and os.path.exists(constants.ICON_PATH):
             self.setWindowIcon(QIcon(constants.ICON_PATH))
 
         self.current_page = 1
         self.total_pages = 1
+        self.total_slots = 0
         self._modified = False
         self._selected_pal = None
         self._selected_slot = None
@@ -118,6 +121,39 @@ class GpsEditorDialog(FramelessDialog):
         self.max_buff_all_btn.clicked.connect(self._max_buff_all)
         header.addWidget(self.max_buff_all_btn)
 
+        self.all_skills_all_btn = QPushButton(t('edit_pals.all_skills_all'))
+        self.all_skills_all_btn.setFixedHeight(24)
+        self.all_skills_all_btn.setStyleSheet(
+            'QPushButton { background: rgba(245,158,11,0.12); color: #F59E0B; border: 1px solid rgba(245,158,11,0.25); border-radius: 5px; padding: 4px 10px; font-weight: 600; font-size: 10px; }'
+            'QPushButton:hover { background: rgba(245,158,11,0.25); border-color: rgba(245,158,11,0.5); color: #FFFFFF; }'
+        )
+        self.all_skills_all_btn.setCursor(Qt.PointingHandCursor)
+        self.all_skills_all_btn.setToolTip(t('edit_pals.all_skills_all_hint'))
+        self.all_skills_all_btn.clicked.connect(self._all_skills_all)
+        header.addWidget(self.all_skills_all_btn)
+
+        self.sort_btn = QPushButton(t('edit_pals.sort_btn'))
+        self.sort_btn.setFixedHeight(24)
+        self.sort_btn.setStyleSheet(
+            'QPushButton { background: rgba(148,163,184,0.12); color: #94A3B8; border: 1px solid rgba(148,163,184,0.25); border-radius: 5px; padding: 4px 10px; font-weight: 600; font-size: 10px; }'
+            'QPushButton:hover { background: rgba(148,163,184,0.25); border-color: rgba(148,163,184,0.5); color: #FFFFFF; }'
+        )
+        self.sort_btn.setCursor(Qt.PointingHandCursor)
+        self.sort_btn.setToolTip(t('edit_pals.sort_hint'))
+        self.sort_btn.clicked.connect(self._on_sort_clicked)
+        header.addWidget(self.sort_btn)
+
+        self.select_all_btn = QPushButton(t('pal_editor.select_all_btn'))
+        self.select_all_btn.setFixedHeight(24)
+        self.select_all_btn.setStyleSheet(
+            'QPushButton { background: rgba(56,189,248,0.12); color: #38BDF8; border: 1px solid rgba(56,189,248,0.25); border-radius: 5px; padding: 4px 10px; font-weight: 600; font-size: 10px; }'
+            'QPushButton:hover { background: rgba(56,189,248,0.25); border-color: rgba(56,189,248,0.5); color: #FFFFFF; }'
+        )
+        self.select_all_btn.setCursor(Qt.PointingHandCursor)
+        self.select_all_btn.setToolTip(t('pal_editor.select_all_hint'))
+        self.select_all_btn.clicked.connect(self._on_select_all)
+        header.addWidget(self.select_all_btn)
+
         self.multi_toolbar = QFrame()
         self.multi_toolbar.setObjectName('multiToolbar')
         self.multi_toolbar.setStyleSheet('QFrame#multiToolbar { background: transparent; border: none; }')
@@ -127,7 +163,6 @@ class GpsEditorDialog(FramelessDialog):
         mt_layout.setSpacing(4)
         self.multi_count_label = QLabel()
         self.multi_count_label.setStyleSheet('font-size: 11px; font-weight: 700; color: #38BDF8; background: transparent; border: none; padding: 0 4px;')
-        mt_layout.addWidget(self.multi_count_label)
         def _mt_btn(obj_name, label_key, handler, color):
             btn = QPushButton(t(label_key))
             btn.setObjectName(obj_name)
@@ -139,6 +174,7 @@ class GpsEditorDialog(FramelessDialog):
             mt_layout.addWidget(btn)
         _mt_btn('multi_max_btn', 'pal_editor.bulk_max_btn', self._on_bulk_max_selected, 'A78BFA')
         _mt_btn('multi_buff_btn', 'pal_editor.bulk_max_buff_btn', self._on_bulk_max_buff_selected, 'F97316')
+        _mt_btn('multi_skills_btn', 'pal_editor.bulk_skills_btn', self._on_bulk_all_skills_selected, 'F59E0B')
         _mt_btn('multi_heal_btn', 'pal_editor.bulk_heal_btn', self._on_bulk_heal_selected, '4ADE80')
         _mt_btn('multi_rename_btn', 'pal_editor.bulk_rename_btn', self._on_bulk_rename_selected, 'FBBF24')
         _mt_btn('multi_delete_btn', 'pal_editor.bulk_delete_btn', self._on_bulk_delete_selected, 'FB7185')
@@ -163,6 +199,8 @@ class GpsEditorDialog(FramelessDialog):
         header.addWidget(self.save_btn)
 
         header.addStretch()
+        self.multi_count_label.setVisible(False)
+        header.addWidget(self.multi_count_label)
         self.prev_btn = QPushButton('◀')
         self.prev_btn.setObjectName('navBtn')
         self.prev_btn.setFixedSize(32, 28)
@@ -197,6 +235,7 @@ class GpsEditorDialog(FramelessDialog):
                 slot.rightClicked.connect(self._on_slot_right_clicked)
                 slot.entered.connect(partial(self._on_slot_entered, idx))
                 slot.left.connect(self._on_slot_left)
+                slot.slotDropped.connect(self._on_slot_dropped)
                 self.grid_layout.addWidget(slot, row, col)
                 self.slots.append(slot)
 
@@ -247,6 +286,7 @@ class GpsEditorDialog(FramelessDialog):
             slot.pal_data = pal
             slot.update_display()
             slot.set_selected(False)
+        self._apply_multi_highlights()
         from PySide6.QtWidgets import QApplication
         QApplication.processEvents()
 
@@ -276,6 +316,33 @@ class GpsEditorDialog(FramelessDialog):
     def _on_slot_left(self):
         self.pal_info.clear_hover()
 
+    def _on_slot_dropped(self, src_rel, dst_rel):
+        start = (self.current_page - 1) * PAGE_SIZE
+        if self._swap_gps_slots(start + src_rel, start + dst_rel):
+            self._clear_multi_selection()
+            self._clear_selection()
+            self._update_page()
+            self._mark_modified()
+
+    def _swap_gps_slots(self, a, b):
+        if a == b or not constants.gps_gvas:
+            return False
+        arr = constants.gps_gvas.properties.get('SaveParameterArray', {}).get('value', {}).get('values', [])
+        if not (0 <= a < len(arr) and 0 <= b < len(arr)):
+            return False
+        arr[a], arr[b] = arr[b], arr[a]
+        for idx in (a, b):
+            sp = arr[idx].get('SaveParameter', {}).get('value', {})
+            cid = extract_value(sp, 'CharacterID', 'None') if isinstance(sp, dict) else 'None'
+            if not cid or cid == 'None':
+                self.pals.pop(idx, None)
+                continue
+            si = safe_nested_get(sp, ['SlotId', 'value', 'SlotIndex'])
+            if isinstance(si, dict):
+                si['value'] = idx
+            self.pals[idx] = {'data': sp}
+        return True
+
     def _clear_selection(self):
         self._selected_pal = None
         self._selected_slot = None
@@ -286,6 +353,10 @@ class GpsEditorDialog(FramelessDialog):
             slot.set_selected_multi(False)
 
     def _on_slot_clicked(self, idx):
+        slot = self.slots[idx]
+        if getattr(slot, '_context_click', False):
+            slot._context_click = False
+            return
         start = (self.current_page - 1) * PAGE_SIZE
         abs_idx = start + idx
         pal = self.pals.get(abs_idx)
@@ -308,9 +379,8 @@ class GpsEditorDialog(FramelessDialog):
         if mods & Qt.ShiftModifier and self._multi_select_anchor:
             anchor = self._multi_select_anchor
             self._clear_multi_selection(update_toolbar=False)
-            lo, hi = min(anchor[1], idx), max(anchor[1], idx)
-            for i in range(lo, hi + 1):
-                ai = start + i
+            lo, hi = min(anchor[1], abs_idx), max(anchor[1], abs_idx)
+            for ai in range(lo, hi + 1):
                 stype = 'gps' if self.pals.get(ai) else 'gps_empty'
                 self._toggle_multi(stype, ai, force_add=True)
             self._multi_select_anchor = ('gps', abs_idx)
@@ -342,20 +412,106 @@ class GpsEditorDialog(FramelessDialog):
             self.pal_info.set_clicked_pal(None)
             self.pal_info.clear_hover()
 
+    def _set_slot_multi_highlight(self, abs_idx, on):
+        rel = abs_idx - (self.current_page - 1) * PAGE_SIZE
+        if 0 <= rel < len(self.slots):
+            self.slots[rel].set_selected_multi(on)
+
+    def _apply_multi_highlights(self):
+        start = (self.current_page - 1) * PAGE_SIZE
+        for rel, slot in enumerate(self.slots):
+            abs_idx = start + rel
+            selected = ('gps', abs_idx) in self._multi_selected or ('gps_empty', abs_idx) in self._multi_selected
+            slot.set_selected_multi(selected)
+        self._reapply_selected_highlight()
+
+    def _reapply_selected_highlight(self):
+        if self._selected_slot is None:
+            return
+        rel = self._selected_slot - (self.current_page - 1) * PAGE_SIZE
+        if 0 <= rel < len(self.slots):
+            self.slots[rel].set_selected(True)
+
+    def _on_select_all(self):
+        all_keys = {('gps', abs_idx) for abs_idx in self.pals}
+        if not all_keys:
+            return
+        if all_keys.issubset(self._multi_selected):
+            self._clear_multi_selection()
+            return
+        self._multi_selected = set(all_keys)
+        self._multi_select_anchor = None
+        self._apply_multi_highlights()
+        self._update_multi_toolbar()
+
+    def _on_sort_clicked(self):
+        if not self.pals:
+            return
+        from palworld_aio.widgets.scrollable_context_menu import ScrollableContextMenu
+        popup = ScrollableContextMenu(self)
+        for key, label_key in PAL_SORT_MODES:
+            popup.add_item(key, t(label_key))
+        mode = popup.exec_(self.sort_btn.mapToGlobal(self.sort_btn.rect().bottomLeft()))
+        if not mode:
+            return
+        count = self._sort_gps(mode)
+        self._clear_multi_selection()
+        self._clear_selection()
+        self._update_page()
+        self._mark_modified()
+        if count:
+            show_information(self, t('edit_pals.sort_btn'), t('edit_pals.sort_done', count=count))
+
+    def _sort_gps(self, mode):
+        if not constants.gps_gvas:
+            return 0
+        arr = constants.gps_gvas.properties.get('SaveParameterArray', {}).get('value', {}).get('values', [])
+        if not arr:
+            return 0
+        entries = []
+        for abs_idx in sorted(self.pals):
+            raw = self.pals[abs_idx].get('data')
+            if not isinstance(raw, dict):
+                continue
+            cid = extract_value(raw, 'CharacterID', 'None')
+            if cid == 'None' or not cid:
+                continue
+            inst = None
+            if abs_idx < len(arr) and isinstance(arr[abs_idx], dict):
+                inst = copy.deepcopy(arr[abs_idx].get('InstanceId'))
+            entries.append((copy.deepcopy(raw), inst))
+        if not entries:
+            return 0
+        entries.sort(key=lambda e: pal_sort_key(e[0], mode))
+        for idx in range(len(arr)):
+            self._clear_gps_instance(idx)
+        self.pals = {}
+        placed = 0
+        for idx, (raw, inst) in enumerate(entries):
+            if idx >= len(arr) or not isinstance(arr[idx], dict):
+                break
+            sp = arr[idx].get('SaveParameter', {}).get('value', {})
+            if not isinstance(sp, dict):
+                continue
+            sp.clear()
+            sp.update(copy.deepcopy(raw))
+            set_pal_slot_index(sp, idx)
+            if inst is not None:
+                arr[idx]['InstanceId'] = inst
+            self.pals[idx] = {'data': sp}
+            placed += 1
+        return placed
+
     def _toggle_multi(self, slot_type, abs_idx, force_add=False):
         key = (slot_type, abs_idx)
         if key in self._multi_selected:
             if force_add:
                 return
             self._multi_selected.discard(key)
-            rel = abs_idx % PAGE_SIZE
-            if rel < len(self.slots):
-                self.slots[rel].set_selected_multi(False)
+            self._set_slot_multi_highlight(abs_idx, False)
         else:
             self._multi_selected.add(key)
-            rel = abs_idx % PAGE_SIZE
-            if rel < len(self.slots):
-                self.slots[rel].set_selected_multi(True)
+            self._set_slot_multi_highlight(abs_idx, True)
         self._update_multi_toolbar()
 
     def _clear_multi_selection(self, update_toolbar=True):
@@ -374,16 +530,22 @@ class GpsEditorDialog(FramelessDialog):
         has_empty = any(k[0] == 'gps_empty' for k in self._multi_selected)
         if has_empty or count >= 2:
             self.multi_count_label.setText(t('pal_editor.multi_selected', n=count))
+            self.multi_count_label.setVisible(True)
             self.multi_toolbar.setVisible(True)
             self.restore_all_btn.setVisible(False)
             self.max_all_btn.setVisible(False)
             self.max_buff_all_btn.setVisible(False)
+            self.all_skills_all_btn.setVisible(False)
+            self.sort_btn.setVisible(False)
             self.save_btn.setVisible(False)
         else:
+            self.multi_count_label.setVisible(False)
             self.multi_toolbar.setVisible(False)
             self.restore_all_btn.setVisible(True)
             self.max_all_btn.setVisible(True)
             self.max_buff_all_btn.setVisible(True)
+            self.all_skills_all_btn.setVisible(True)
+            self.sort_btn.setVisible(True)
             self.save_btn.setVisible(True)
 
     def _gather_selected_pals(self):
@@ -546,6 +708,50 @@ class GpsEditorDialog(FramelessDialog):
         self._clear_multi_selection()
         self._mark_modified()
 
+    def _on_bulk_all_skills_selected(self):
+        pals = self._gather_selected_pals()
+        if not pals:
+            return
+        count = self._apply_all_skills_to(pals)
+        if count is None:
+            return
+        self._update_page()
+        self._refresh_info()
+        self._clear_multi_selection()
+        self._mark_modified()
+        show_information(self, t('edit_pals.all_skills_all'), t('edit_pals.all_skills_all_done', count=count))
+
+    def _apply_all_skills_to(self, pals):
+        cheat = PalFrame._cheat_mode
+        key = 'edit_pals.all_skills_all_confirm_cheat' if cheat else 'edit_pals.all_skills_all_confirm'
+        if not show_question(self, t('edit_pals.all_skills_all'), t(key, n=len(pals))):
+            return None
+        passive_keys = _all_passive_skill_keys() if cheat else None
+        count = 0
+        for pal in pals:
+            tr = _get_raw_from_item(pal)
+            if not tr:
+                continue
+            try:
+                _apply_all_skills_raw(tr, passive_keys)
+            except Exception as e:
+                print(f'GPS all-skills error: {e}')
+                continue
+            count += 1
+        return count
+
+    def _all_skills_all(self):
+        pals = list(self.pals.values())
+        if not pals:
+            return
+        count = self._apply_all_skills_to(pals)
+        if count is None:
+            return
+        self._update_page()
+        self._refresh_info()
+        self._mark_modified()
+        show_information(self, t('edit_pals.all_skills_all'), t('edit_pals.all_skills_all_done', count=count))
+
     def _on_bulk_rename_selected(self):
         pals = self._gather_selected_pals()
         if not pals:
@@ -607,13 +813,9 @@ class GpsEditorDialog(FramelessDialog):
                     self._clear_gps_instance(abs_idx)
                     del self.pals[abs_idx]
                     break
-            rel = abs_idx % PAGE_SIZE
-            if rel < len(self.slots):
-                self.slots[rel].pal_data = None
-                self.slots[rel].update_display()
-                self.slots[rel].set_selected(False)
         self._clear_multi_selection()
         self._clear_selection()
+        self._update_page()
         self._mark_modified()
 
     def _on_bulk_add_selected(self):
@@ -663,11 +865,6 @@ class GpsEditorDialog(FramelessDialog):
         elif action == 'delete' and raw:
             if not show_question(self, t('edit_pals.confirm_delete'), 'Delete this GPS pal?'):
                 return
-            for k in list(raw.keys()):
-                if k != 'SlotId':
-                    del raw[k]
-            raw['CharacterID'] = {'id': None, 'type': 'NameProperty', 'value': 'None'}
-            raw['Level'] = {'id': None, 'type': 'ByteProperty', 'value': {'type': 'None', 'value': 1}}
             self._clear_gps_instance(abs_idx)
             self.pals.pop(abs_idx, None)
             self.slots[slot_idx].pal_data = None
@@ -687,7 +884,15 @@ class GpsEditorDialog(FramelessDialog):
                     self._mark_modified()
                     self._update_page()
 
+        elif action == 'clone_bulk' and raw:
+            pals = self._gather_selected_pals() or [pal]
+            self._clone_bulk(pals)
+
         elif action == 'clone' and raw:
+            selected = self._gather_selected_pals()
+            if len(selected) > 1:
+                self._clone_each_selected(selected)
+                return
             empty_idx = None
             start_page = (self.current_page - 1) * PAGE_SIZE
             for offset in range(PAGE_SIZE):
@@ -696,7 +901,7 @@ class GpsEditorDialog(FramelessDialog):
                     empty_idx = ai
                     break
             if empty_idx is None:
-                show_warning(self, 'Clone', 'No empty slot on this page.')
+                show_warning(self, t('edit_pals.ctx.clone'), t('edit_pals.clone_storage_full'))
                 return
             new_raw = copy.deepcopy(raw)
             from palworld_aio.managers.func_manager import _restore_one_pal
@@ -709,8 +914,9 @@ class GpsEditorDialog(FramelessDialog):
             if self._set_gps_slot(empty_idx, new_raw):
                 self.pals[empty_idx] = {'data': new_raw}
                 self._mark_modified()
+                self.current_page = empty_idx // PAGE_SIZE + 1
                 self._update_page()
-                show_information(self, 'Clone', 'GPS pal cloned.')
+                show_information(self, t('edit_pals.ctx.clone'), t('edit_pals.clone_done_slot', slot=empty_idx + 1))
 
         elif action == 'export_pal' and raw:
             cid = extract_value(raw, 'CharacterID', 'None')
@@ -738,7 +944,14 @@ class GpsEditorDialog(FramelessDialog):
             fps, _ = QFileDialog.getOpenFileNames(self, t('edit_pals.import_pal'), '', 'Pal Files (*.pstpal *.json)')
             if not fps:
                 return
+            target = abs_idx
+            imported_count = 0
+            out_of_space = False
             for fp in fps:
+                target = self._next_free_gps_slot(target)
+                if target is None:
+                    out_of_space = True
+                    break
                 try:
                     imported = _import_pal_raw(fp) if fp.endswith('.pstpal') else _gps_json.load(fp)
                 except Exception as e:
@@ -746,14 +959,20 @@ class GpsEditorDialog(FramelessDialog):
                     continue
                 cid = extract_value(imported, 'CharacterID', 'None')
                 if cid == 'None' or not cid:
+                    show_warning(self, t('edit_pals.import_pal'), f'Invalid pal file: {os.path.basename(fp)}')
                     continue
-                if self._set_gps_slot(abs_idx, imported):
+                if self._set_gps_slot(target, imported):
                     from palworld_aio.managers.func_manager import _restore_one_pal
                     _restore_one_pal(imported)
-                    self.pals[abs_idx] = {'data': imported}
+                    self.pals[target] = {'data': imported}
                     self._mark_modified()
+                    imported_count += 1
+                    target += 1
             self._update_page()
-            show_information(self, t('edit_pals.import_pal'), t('edit_pals.import_pal.success', count=len(fps)))
+            if out_of_space:
+                show_warning(self, t('edit_pals.import_pal'), t('edit_pals.import_pal_no_space', count=imported_count))
+            else:
+                show_information(self, t('edit_pals.import_pal'), t('edit_pals.import_pal.success', count=imported_count))
 
         elif action == 'boss_toggle' and raw:
             cid = extract_value(raw, 'CharacterID', '')
@@ -800,6 +1019,82 @@ class GpsEditorDialog(FramelessDialog):
             self._refresh_info()
             self._mark_modified()
 
+    def _clone_each_selected(self, pals):
+        pals = [p for p in pals if _get_raw_from_item(p)]
+        if not pals:
+            return
+        free = max(0, getattr(self, 'total_slots', 0) - len(self.pals))
+        if free < 1:
+            show_warning(self, t('edit_pals.ctx.clone'), t('edit_pals.clone_bulk_full'))
+            return
+        self._clone_with_counts(pals, [1] * len(pals), t('edit_pals.ctx.clone'))
+
+    def _clone_bulk(self, pals):
+        pals = [p for p in pals if _get_raw_from_item(p)]
+        if not pals:
+            return
+        free = max(0, getattr(self, 'total_slots', 0) - len(self.pals))
+        if free < 1:
+            show_warning(self, t('edit_pals.ctx.clone_bulk'), t('edit_pals.clone_bulk_full'))
+            return
+        from palworld_aio.editor.pal_editor.create_dialogs import CloneBulkDialog
+        counts = CloneBulkDialog.ask(pals, free, self)
+        if not counts:
+            return
+        self._clone_with_counts(pals, counts, t('edit_pals.ctx.clone_bulk'))
+
+    def _clone_with_counts(self, pals, counts, title):
+        from palworld_aio.managers.func_manager import _restore_one_pal
+        made = 0
+        out_of_space = False
+        for pal, count in zip(pals, counts):
+            if count < 1:
+                continue
+            raw = _get_raw_from_item(pal)
+            template = copy.deepcopy(raw)
+            _restore_one_pal(template)
+            src_cid = extract_value(raw, 'CharacterID', '')
+            src_nick = extract_value(raw, 'NickName', '') or ''
+            clone_nick = creation_nickname(src_nick or (resolve_name(src_cid, PalFrame._NAMEMAP) or src_cid))
+            if clone_nick:
+                template['NickName'] = {'id': None, 'type': 'StrProperty', 'value': clone_nick}
+            for _ in range(count):
+                idx = self._next_free_gps_slot(0)
+                if idx is None:
+                    out_of_space = True
+                    break
+                if not self._set_gps_slot(idx, template):
+                    out_of_space = True
+                    break
+                arr = constants.gps_gvas.properties.get('SaveParameterArray', {}).get('value', {}).get('values', [])
+                sp = arr[idx].get('SaveParameter', {}).get('value', {})
+                si = safe_nested_get(sp, ['SlotId', 'value', 'SlotIndex'])
+                if isinstance(si, dict):
+                    si['value'] = idx
+                self.pals[idx] = {'data': sp}
+                made += 1
+            if out_of_space:
+                break
+        self._clear_multi_selection()
+        self._clear_selection()
+        self._update_page()
+        self._mark_modified()
+        if out_of_space:
+            show_warning(self, title, t('edit_pals.clone_bulk_no_space', count=made))
+        else:
+            show_information(self, title, t('edit_pals.clone_bulk_done', count=made))
+
+    def _next_free_gps_slot(self, start):
+        total = getattr(self, 'total_slots', 0)
+        if total <= 0:
+            return None
+        if not 0 <= start < total:
+            start = 0
+        for abs_idx in list(range(start, total)) + list(range(0, start)):
+            if abs_idx not in self.pals:
+                return abs_idx
+        return None
+
     def _set_gps_slot(self, abs_idx, raw_data):
         if not constants.gps_gvas:
             return False
@@ -823,6 +1118,13 @@ class GpsEditorDialog(FramelessDialog):
             return
         arr = constants.gps_gvas.properties.get('SaveParameterArray', {}).get('value', {}).get('values', [])
         if abs_idx < len(arr) and isinstance(arr[abs_idx], dict):
+            sp = arr[abs_idx].get('SaveParameter', {}).get('value', {})
+            if isinstance(sp, dict):
+                for k in list(sp.keys()):
+                    if k != 'SlotId':
+                        del sp[k]
+                sp['CharacterID'] = {'id': None, 'type': 'NameProperty', 'value': 'None'}
+                sp['Level'] = {'id': None, 'type': 'ByteProperty', 'value': {'type': 'None', 'value': 1}}
             inst = arr[abs_idx].get('InstanceId')
             if isinstance(inst, dict):
                 empty = '00000000-0000-0000-0000-000000000000'
